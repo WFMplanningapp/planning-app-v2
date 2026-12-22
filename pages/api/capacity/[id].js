@@ -116,20 +116,78 @@ export default async function handler(req, res) {
       })
     }
 
-    const fromIndex = fromWeek
-      ? allWeeks.findIndex(
-          (week) =>
-            normalizeWeekCode(week.code) ===
-            fromWeek
+    /*
+     * Normalized lookup helper. Kept beside the
+     * week collection so every index lookup below
+     * uses the exact same comparison.
+     */
+    const indexOfWeekCode = (code) =>
+      allWeeks.findIndex(
+        (week) =>
+          normalizeWeekCode(week.code) === code
+      )
+
+    /*
+     * Load every entry for this plan up front so the
+     * plan-start resolution below can fall back to the
+     * earliest recorded entry without a second read.
+     */
+    const allEntries = await db
+      .collection("capEntries")
+      .find({
+        capPlan: id,
+      })
+      .toArray()
+
+    /*
+     * Resolve the plan's own first week.
+     *
+     * The capPlans collection stores this as
+     * `firstWeek`, a plain string such as "2023w1"
+     * (lowercase 'w', no zero padding).
+     * normalizeWeekCode canonicalises both sides of
+     * the comparison, so a direct lookup is enough.
+     *
+     * This is the lower bound: capacity must never
+     * be generated for weeks before the plan existed.
+     */
+    let planStartIndex =
+      typeof capPlan.firstWeek === "string"
+        ? indexOfWeekCode(
+            normalizeWeekCode(capPlan.firstWeek)
+          )
+        : -1
+
+    /*
+     * Safety net: if the plan carries no usable
+     * start week, begin at its earliest recorded
+     * entry rather than at week #1 of the global
+     * calendar.
+     */
+    if (planStartIndex === -1) {
+      const positions = allEntries
+        .map((entry) =>
+          indexOfWeekCode(
+            normalizeWeekCode(
+              typeof entry.week === "string"
+                ? entry.week
+                : entry.week?.code
+            )
+          )
         )
-      : 0
+        .filter((index) => index !== -1)
+
+      planStartIndex = positions.length
+        ? Math.min(...positions)
+        : 0
+    }
+
+    let fromIndex = fromWeek
+      ? indexOfWeekCode(fromWeek)
+      : planStartIndex
 
     const toIndex = toWeek
-      ? allWeeks.findIndex(
-          (week) =>
-            normalizeWeekCode(week.code) ===
-            toWeek
-        )
+      ? indexOfWeekCode(toWeek)
       : allWeeks.length - 1
 
     if (fromWeek && fromIndex === -1) {
@@ -144,6 +202,14 @@ export default async function handler(req, res) {
       })
     }
 
+    /*
+     * Never look before the plan existed. A requested
+     * 'from' earlier than the plan start is clamped.
+     */
+    if (fromIndex < planStartIndex) {
+      fromIndex = planStartIndex
+    }
+
     if (fromIndex > toIndex) {
       return res.status(400).json({
         message:
@@ -153,10 +219,12 @@ export default async function handler(req, res) {
 
     /*
      * Earlier weeks are retained because they may
-     * be needed by carry-forward calculations.
+     * be needed by carry-forward calculations. The
+     * window now begins at the plan start, not at the
+     * first week in the database.
      */
     const calculationWeeks = allWeeks.slice(
-      0,
+      planStartIndex,
       toIndex + 1
     )
 
@@ -165,13 +233,6 @@ export default async function handler(req, res) {
         normalizeWeekCode(week.code)
       )
     )
-
-    const allEntries = await db
-      .collection("capEntries")
-      .find({
-        capPlan: id,
-      })
-      .toArray()
 
     const entries = allEntries.filter((entry) => {
       const entryWeekCode =
