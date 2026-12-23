@@ -20,6 +20,14 @@ const normalizeWeekCode = (value) => {
   return `${match[1]}w${Number(match[2])}`
 }
 
+const getWeekCode = (week) => {
+  if (typeof week === "string") {
+    return week
+  }
+
+  return week?.code
+}
+
 export default async function handler(req, res) {
   if (req.method !== "GET") {
     res.setHeader("Allow", ["GET"])
@@ -128,18 +136,6 @@ export default async function handler(req, res) {
       )
 
     /*
-     * Load every entry for this plan up front so the
-     * plan-start resolution below can fall back to the
-     * earliest recorded entry without a second read.
-     */
-    const allEntries = await db
-      .collection("capEntries")
-      .find({
-        capPlan: id,
-      })
-      .toArray()
-
-    /*
      * Resolve the plan's own first week.
      *
      * The capPlans collection stores this as
@@ -148,8 +144,11 @@ export default async function handler(req, res) {
      * normalizeWeekCode canonicalises both sides of
      * the comparison, so a direct lookup is enough.
      *
-     * This is the lower bound: capacity must never
-     * be generated for weeks before the plan existed.
+     * IMPORTANT: This is now ONLY a display lower
+     * bound. It must never shorten the calculation
+     * window, because the pass-through balance
+     * depends on every week from the start of the
+     * calendar.
      */
     let planStartIndex =
       typeof capPlan.firstWeek === "string"
@@ -160,18 +159,22 @@ export default async function handler(req, res) {
 
     /*
      * Safety net: if the plan carries no usable
-     * start week, begin at its earliest recorded
-     * entry rather than at week #1 of the global
-     * calendar.
+     * start week, fall back to its earliest recorded
+     * entry for the display bound.
      */
+    const allEntries = await db
+      .collection("capEntries")
+      .find({
+        capPlan: id,
+      })
+      .toArray()
+
     if (planStartIndex === -1) {
       const positions = allEntries
         .map((entry) =>
           indexOfWeekCode(
             normalizeWeekCode(
-              typeof entry.week === "string"
-                ? entry.week
-                : entry.week?.code
+              getWeekCode(entry.week)
             )
           )
         )
@@ -182,9 +185,13 @@ export default async function handler(req, res) {
         : 0
     }
 
+    /*
+     * Resolve the requested window against the full
+     * calendar (not against the plan start).
+     */
     let fromIndex = fromWeek
       ? indexOfWeekCode(fromWeek)
-      : planStartIndex
+      : 0
 
     const toIndex = toWeek
       ? indexOfWeekCode(toWeek)
@@ -202,14 +209,6 @@ export default async function handler(req, res) {
       })
     }
 
-    /*
-     * Never look before the plan existed. A requested
-     * 'from' earlier than the plan start is clamped.
-     */
-    if (fromIndex < planStartIndex) {
-      fromIndex = planStartIndex
-    }
-
     if (fromIndex > toIndex) {
       return res.status(400).json({
         message:
@@ -218,13 +217,18 @@ export default async function handler(req, res) {
     }
 
     /*
-     * Earlier weeks are retained because they may
-     * be needed by carry-forward calculations. The
-     * window now begins at the plan start, not at the
-     * first week in the database.
+     * CALCULATION WINDOW — always the whole calendar
+     * from week #1 up to `toIndex`.
+     *
+     * This is the critical fix: the pass-through
+     * (leavers, new hires, carry-forward) must see
+     * every preceding week, exactly as the reporting
+     * API (multiple.js) does. Starting at the plan
+     * start produced a different opening balance and
+     * therefore different numbers.
      */
     const calculationWeeks = allWeeks.slice(
-      planStartIndex,
+      0,
       toIndex + 1
     )
 
@@ -234,16 +238,13 @@ export default async function handler(req, res) {
       )
     )
 
-    const entries = allEntries.filter((entry) => {
-      const entryWeekCode =
-        typeof entry.week === "string"
-          ? entry.week
-          : entry.week?.code
-
-      return calculationWeekCodes.has(
-        normalizeWeekCode(entryWeekCode)
+    const entries = allEntries.filter((entry) =>
+      calculationWeekCodes.has(
+        normalizeWeekCode(
+          getWeekCode(entry.week)
+        )
       )
-    })
+    )
 
     const generatedResult =
       await generateCapacity(
@@ -257,27 +258,35 @@ export default async function handler(req, res) {
         ? generatedResult
         : []
 
+    /*
+     * DISPLAY WINDOW — plan-aware.
+     *
+     * Capacity must never be returned for weeks
+     * before the plan existed, so the returned
+     * range starts at the later of the requested
+     * `from` and the plan's own start week.
+     */
+    const displayFromIndex = Math.max(
+      fromIndex,
+      planStartIndex
+    )
+
     const requestedWeekCodes = new Set(
       allWeeks
-        .slice(fromIndex, toIndex + 1)
+        .slice(displayFromIndex, toIndex + 1)
         .map((week) =>
           normalizeWeekCode(week.code)
         )
     )
 
     const capacity =
-      generatedCapacity.filter((weekly) => {
-        const generatedWeekCode =
-          typeof weekly.week === "string"
-            ? weekly.week
-            : weekly.week?.code
-
-        return requestedWeekCodes.has(
+      generatedCapacity.filter((weekly) =>
+        requestedWeekCodes.has(
           normalizeWeekCode(
-            generatedWeekCode
+            getWeekCode(weekly.week)
           )
         )
-      })
+      )
 
     res.setHeader(
       "Cache-Control",
@@ -286,7 +295,8 @@ export default async function handler(req, res) {
 
     const range = {
       from:
-        allWeeks[fromIndex]?.code || null,
+        allWeeks[displayFromIndex]?.code ||
+        null,
       to:
         allWeeks[toIndex]?.code || null,
     }
